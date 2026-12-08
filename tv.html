@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TV EcoPower</title>
+<!--
+  SLIDESHOW DAS TVs - EcoPower
+  ----------------------------------------------------------------
+  Mostra em loop as imagens de UMA pasta do Google Drive compartilhada
+  como "Qualquer pessoa com o link".
+
+  Endereço usado em cada TV:
+    https://SEU_USUARIO.github.io/tvs/tv.html?p=ID_DA_PASTA
+
+  Parâmetros opcionais no endereço:
+    &t=20      segundos por slide (padrão: 15, mínimo: 3)
+    &selo=0    esconde o selo "Atualizado em" do canto da tela
+
+  Ordem dos slides: nome do arquivo (use 01_, 02_, 03_...).
+  Imagem nova na pasta entra sozinha em até 5 minutos.
+
+  ATENÇÃO: nunca escreva IDs de pasta neste arquivo; eles vão só no
+  endereço salvo em cada TV. Este arquivo fica num repositório público.
+
+  JavaScript propositalmente no estilo antigo (ES5, sem fetch/Promise)
+  para rodar nos navegadores das Smart TVs mais antigas.
+-->
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000; overflow: hidden; cursor: none;
+  }
+  .slide {
+    position: absolute; top: 0; left: 0; border: 0;
+    opacity: 0;
+    -webkit-transition: opacity 1s ease-in-out;
+    transition: opacity 1s ease-in-out;
+  }
+  .slide.on { opacity: 1; }
+  #selo {
+    position: absolute; right: 1.2%; bottom: 1.6%; z-index: 5;
+    padding: 4px 10px; border-radius: 4px;
+    font: 14px Arial, Helvetica, sans-serif; color: #fff;
+    background: rgba(0, 0, 0, 0.45);
+    display: none;
+  }
+  #msg {
+    position: absolute; top: 50%; left: 0; width: 100%; margin-top: -70px;
+    z-index: 10; text-align: center; line-height: 1.5;
+    font: 28px Arial, Helvetica, sans-serif; color: #e6e6e6;
+    display: none;
+  }
+  #msg small { display: block; font-size: 18px; color: #9a9a9a; }
+</style>
+</head>
+<body>
+<img id="a" class="slide" alt="">
+<img id="b" class="slide" alt="">
+<div id="selo"></div>
+<div id="msg"></div>
+
+<script>
+/* ===================== CONFIGURAÇÃO ===================== */
+var CONFIG = {
+  API_KEY: 'AIzaSyBLydKcUUaZMnVlyUKAKmM9oxHvJtHBoNY',   /* chave do Google Cloud (restrita) */
+  SEGUNDOS_PADRAO: 15,                   /* tempo de cada slide sem &t= */
+  ATUALIZAR_LISTA_MIN: 5,                /* de quanto em quanto tempo relê a pasta */
+  RECARREGAR_PAGINA_MIN: 60              /* recarrega a página inteira (limpa memória) */
+};
+/* ======================================================== */
+
+(function () {
+  var params = lerParametros();
+  var pasta = params.p || '';
+  var segundos = parseInt(params.t, 10);
+  if (!(segundos >= 3)) { segundos = CONFIG.SEGUNDOS_PADRAO; }
+  var mostrarSelo = params.selo !== '0';
+
+  var camadas = [document.getElementById('a'), document.getElementById('b')];
+  var ativa = 0;
+  var urlAtual = '';
+  var lista = [];
+  var indice = -1;
+  var rodando = false;
+  var algumaImagemExibida = false;
+  var falhasSeguidas = 0;
+  var inicio = new Date().getTime();
+  /* imagens já baixadas, por endereço: cada print é baixado uma vez
+     e reaproveitado nas voltas seguintes até o arquivo mudar no Drive */
+  var cache = {};
+
+  /* ---------- utilidades ---------- */
+  function lerParametros() {
+    var r = {};
+    var q = window.location.search.replace(/^\?/, '');
+    if (!q) { return r; }
+    var partes = q.split('&');
+    for (var i = 0; i < partes.length; i++) {
+      var kv = partes[i].split('=');
+      if (kv[0]) {
+        r[decodeURIComponent(kv[0])] =
+          kv.length > 1 ? decodeURIComponent(kv[1].replace(/\+/g, ' ')) : '';
+      }
+    }
+    return r;
+  }
+
+  function mensagem(titulo, detalhe) {
+    var el = document.getElementById('msg');
+    if (!titulo) { el.style.display = 'none'; return; }
+    while (el.firstChild) { el.removeChild(el.firstChild); }
+    el.appendChild(document.createTextNode(titulo));
+    if (detalhe) {
+      var s = document.createElement('small');
+      s.appendChild(document.createTextNode(detalhe));
+      el.appendChild(s);
+    }
+    el.style.display = 'block';
+  }
+
+  function doisDigitos(n) { return (n < 10 ? '0' : '') + n; }
+
+  function descreverErro(status) {
+    if (status === 0)   { return 'Sem conexão com a internet (ou tempo esgotado)'; }
+    if (status === 400) { return 'Erro 400: confira o ID da pasta no endereço (p=)'; }
+    if (status === 403) { return 'Erro 403: chave de API recusada (restrição de site, API do Drive desativada ou cota)'; }
+    if (status === 404) { return 'Erro 404: pasta não encontrada ou não compartilhada por link'; }
+    return 'Erro ' + status + ' ao consultar o Google Drive';
+  }
+
+  /* ---------- Google Drive ---------- */
+  function urlLista() {
+    var q = "'" + pasta + "' in parents and trashed = false and mimeType contains 'image/'";
+    return 'https://www.googleapis.com/drive/v3/files' +
+      '?q=' + encodeURIComponent(q) +
+      '&orderBy=name&pageSize=100' +
+      '&fields=' + encodeURIComponent('files(id,name,modifiedTime)') +
+      '&key=' + encodeURIComponent(CONFIG.API_KEY);
+  }
+
+  function urlImagem(arq) {
+    /* quotaUser muda quando o arquivo muda: força a TV a baixar a versão nova */
+    var versao = Date.parse(arq.modifiedTime) || 0;
+    return 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(arq.id) +
+      '?alt=media&key=' + encodeURIComponent(CONFIG.API_KEY) +
+      '&quotaUser=v' + versao;
+  }
+
+  function buscarLista(aoTerminar) {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', urlLista(), true);
+    try { xhr.timeout = 20000; } catch (e) { /* navegadores antigos */ }
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) { return; }
+      if (xhr.status === 200) {
+        var dados;
+        try { dados = JSON.parse(xhr.responseText); }
+        catch (e) { aoTerminar(null, 'Resposta inválida do Google Drive'); return; }
+        aoTerminar(dados.files || [], null);
+      } else {
+        aoTerminar(null, descreverErro(xhr.status));
+      }
+    };
+    xhr.send(null);
+  }
+
+  /* ---------- ciclo da lista ---------- */
+  function atualizarLista() {
+    buscarLista(function (arquivos, erro) {
+      var espera = CONFIG.ATUALIZAR_LISTA_MIN * 60000;
+
+      if (erro) {
+        if (!algumaImagemExibida) {
+          mensagem('Não foi possível carregar os slides', erro + ' · nova tentativa em 1 minuto');
+          espera = 60000;
+        }
+        /* se já havia slides, continua mostrando os que tem */
+      } else if (arquivos.length === 0) {
+        lista = [];
+        mensagem('Nenhuma imagem nesta pasta', 'Confira a pasta do Drive e o ID no endereço (p=)');
+        espera = 60000;
+      } else {
+        lista = arquivos;
+        limparCache();
+        if (!algumaImagemExibida) { mensagem(null); }
+        if (!rodando) { rodando = true; proximo(); }
+      }
+      setTimeout(atualizarLista, espera);
+    });
+  }
+
+  /* ---------- ciclo dos slides ---------- */
+  function proximo() {
+    if (lista.length === 0) { rodando = false; return; }
+
+    /* recarga periódica, feita na troca de slide para não "piscar" no meio */
+    if (new Date().getTime() - inicio > CONFIG.RECARREGAR_PAGINA_MIN * 60000) {
+      window.location.reload();
+      return;
+    }
+
+    indice = (indice + 1) % lista.length;
+    var arq = lista[indice];
+    var url = urlImagem(arq);
+
+    if (cache[url]) {
+      mostrar(url, arq, cache[url]);
+      setTimeout(proximo, segundos * 1000);
+      return;
+    }
+
+    var img = new Image();
+    var concluido = false;
+
+    img.onload = function () {
+      if (concluido) { return; }
+      concluido = true;
+      falhasSeguidas = 0;
+      cache[url] = img;
+      mostrar(url, arq, img);
+      setTimeout(proximo, segundos * 1000);
+    };
+    img.onerror = function () {
+      if (concluido) { return; }
+      concluido = true;
+      falhasSeguidas++;
+      if (!algumaImagemExibida && falhasSeguidas >= lista.length) {
+        mensagem('As imagens não carregaram',
+          'Confira se a pasta está como "Qualquer pessoa com o link" e a chave de API');
+      }
+      setTimeout(proximo, falhasSeguidas >= lista.length ? 30000 : 2000);
+    };
+    img.src = url;
+  }
+
+  function limparCache() {
+    var validas = {};
+    for (var i = 0; i < lista.length; i++) { validas[urlImagem(lista[i])] = true; }
+    for (var k in cache) {
+      if (cache.hasOwnProperty(k) && !validas[k]) { delete cache[k]; }
+    }
+  }
+
+  /* encaixa a imagem na tela sem distorcer (vale para prints fora de 16:9) */
+  function ajustar(el, img) {
+    var W = window.innerWidth || document.documentElement.clientWidth;
+    var H = window.innerHeight || document.documentElement.clientHeight;
+    var w = img.naturalWidth || img.width;
+    var h = img.naturalHeight || img.height;
+    if (!w || !h) { w = W; h = H; }
+    var s = Math.min(W / w, H / h);
+    var lw = Math.round(w * s);
+    var lh = Math.round(h * s);
+    el.style.width = lw + 'px';
+    el.style.height = lh + 'px';
+    el.style.left = Math.round((W - lw) / 2) + 'px';
+    el.style.top = Math.round((H - lh) / 2) + 'px';
+  }
+
+  function mostrar(url, arq, img) {
+    if (url !== urlAtual) {
+      var proxima = 1 - ativa;
+      ajustar(camadas[proxima], img);
+      camadas[proxima].src = url;
+      camadas[proxima].className = 'slide on';
+      camadas[ativa].className = 'slide';
+      ativa = proxima;
+      urlAtual = url;
+    }
+    if (!algumaImagemExibida) { algumaImagemExibida = true; mensagem(null); }
+    /* troca o selo no meio da transição, junto com a imagem */
+    setTimeout(function () { atualizarSelo(arq); }, 500);
+  }
+
+  function atualizarSelo(arq) {
+    var el = document.getElementById('selo');
+    var ms = Date.parse(arq.modifiedTime);
+    if (!mostrarSelo || isNaN(ms)) { el.style.display = 'none'; return; }
+    var d = new Date(ms);
+    el.innerHTML = 'Atualizado em ' + doisDigitos(d.getDate()) + '/' +
+      doisDigitos(d.getMonth() + 1) + ' às ' +
+      doisDigitos(d.getHours()) + ':' + doisDigitos(d.getMinutes());
+    el.style.display = 'block';
+  }
+
+  /* ---------- início ---------- */
+  if (!CONFIG.API_KEY || CONFIG.API_KEY.indexOf('COLE_AQUI') === 0) {
+    mensagem('Chave de API não configurada', 'Cole a chave em API_KEY no arquivo tv.html');
+    return;
+  }
+  if (!pasta) {
+    mensagem('Endereço incompleto', 'Falta o ID da pasta: tv.html?p=ID_DA_PASTA');
+    return;
+  }
+  atualizarLista();
+})();
+</script>
+</body>
+</html>
