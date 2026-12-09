@@ -52,6 +52,12 @@
     display: none;
   }
   #msg small { display: block; font-size: 18px; color: #9a9a9a; }
+  #diag {
+    position: absolute; top: 4%; left: 4%; right: 4%; z-index: 20;
+    font: 22px "Courier New", Courier, monospace; color: #e6e6e6;
+    line-height: 1.6; white-space: pre-wrap; word-wrap: break-word;
+    display: none;
+  }
 </style>
 </head>
 <body>
@@ -59,20 +65,25 @@
 <img id="b" class="slide" alt="">
 <div id="selo"></div>
 <div id="msg"></div>
+<div id="diag"></div>
 
 <script>
 /* ===================== CONFIGURAÇÃO ===================== */
 var CONFIG = {
   API_KEY: 'AIzaSyCuJ9gozupSl7R7mUkpVH3UkxHtFpO4uPw',   /* chave do Google Cloud (restrita) */
-  SEGUNDOS_PADRAO: 45,                   /* tempo de cada slide sem &t= */
+  SEGUNDOS_PADRAO: 15,                   /* tempo de cada slide sem &t= */
   ATUALIZAR_LISTA_MIN: 5,                /* de quanto em quanto tempo relê a pasta */
   RECARREGAR_PAGINA_MIN: 60              /* recarrega a página inteira (limpa memória) */
 };
 /* ======================================================== */
 
+var VERSAO = 'v2 · 09/12/2026';
+
 (function () {
   var params = lerParametros();
-  var pasta = params.p || '';
+  /* tira espaços e barras/pontos que o teclado da TV possa ter colado no fim */
+  var pasta = (params.p || '').replace(/^\s+|[\s\/.]+$/g, '');
+  var diag = params.diag === '1';
   var segundos = parseInt(params.t, 10);
   if (!(segundos >= 3)) { segundos = CONFIG.SEGUNDOS_PADRAO; }
   var mostrarSelo = params.selo !== '0';
@@ -130,13 +141,52 @@ var CONFIG = {
   }
 
   /* ---------- Google Drive ---------- */
-  function urlLista() {
-    var q = "'" + pasta + "' in parents and trashed = false and mimeType contains 'image/'";
+  function urlLista(todosOsTipos) {
+    var q = "'" + pasta + "' in parents and trashed = false" +
+      (todosOsTipos ? '' : " and mimeType contains 'image/'");
     return 'https://www.googleapis.com/drive/v3/files' +
       '?q=' + encodeURIComponent(q) +
       '&orderBy=name&pageSize=100' +
-      '&fields=' + encodeURIComponent('files(id,name,modifiedTime)') +
-      '&key=' + encodeURIComponent(CONFIG.API_KEY);
+      '&fields=' + encodeURIComponent('files(id,name,mimeType,modifiedTime)') +
+      '&key=' + encodeURIComponent(CONFIG.API_KEY) +
+      /* valor sempre diferente: impede navegador antigo de reaproveitar resposta velha */
+      '&quotaUser=l' + new Date().getTime();
+  }
+
+  function urlPasta() {
+    return 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(pasta) +
+      '?fields=' + encodeURIComponent('id,name,mimeType') +
+      '&key=' + encodeURIComponent(CONFIG.API_KEY) +
+      '&quotaUser=f' + new Date().getTime();
+  }
+
+  /* GET genérico: devolve (status, objeto JSON ou null, texto bruto) */
+  function pedir(url, aoTerminar) {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', url, true);
+    try { xhr.timeout = 20000; } catch (e) { /* navegadores antigos */ }
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) { return; }
+      var dados = null;
+      try { dados = JSON.parse(xhr.responseText); } catch (e) { dados = null; }
+      aoTerminar(xhr.status, dados, xhr.responseText || '');
+    };
+    xhr.send(null);
+  }
+
+  /* confere se o ID do endereço é mesmo de uma pasta compartilhada */
+  function verificarPasta(aoTerminar) {
+    pedir(urlPasta(), function (status, dados) {
+      if (status === 200 && dados && dados.mimeType === 'application/vnd.google-apps.folder') {
+        aoTerminar('ok', dados.name);
+      } else if (status === 200) {
+        aoTerminar('nao_pasta', dados && dados.name);
+      } else if (status === 404) {
+        aoTerminar('nao_encontrada', null);
+      } else {
+        aoTerminar('erro', descreverErro(status));
+      }
+    });
   }
 
   function urlImagem(arq) {
@@ -178,8 +228,24 @@ var CONFIG = {
         /* se já havia slides, continua mostrando os que tem */
       } else if (arquivos.length === 0) {
         lista = [];
-        mensagem('Nenhuma imagem nesta pasta', 'Confira a pasta do Drive e o ID no endereço (p=)');
         espera = 60000;
+        /* lista vazia pode ser pasta vazia OU ID errado: o Google responde
+           igual nos dois casos, então confere a pasta para dar a mensagem certa */
+        verificarPasta(function (resultado, info) {
+          if (resultado === 'ok') {
+            mensagem('A pasta "' + info + '" está sem imagens',
+              'O endereço está certo. Confira se o script gravou os prints nessa pasta');
+          } else if (resultado === 'nao_encontrada') {
+            mensagem('Pasta não encontrada: o ID no endereço não confere',
+              'Compare letra por letra (I e l, O e 0, _ no fim). ID recebido: ' + pasta +
+              ' (' + pasta.length + ' caracteres)');
+          } else if (resultado === 'nao_pasta') {
+            mensagem('O ID do endereço é de um arquivo, não de uma pasta',
+              'Use o ID que aparece depois de /folders/ na barra de endereço do Drive');
+          } else {
+            mensagem('Não foi possível carregar os slides', info + ' · nova tentativa em 1 minuto');
+          }
+        });
       } else {
         lista = arquivos;
         limparCache();
@@ -293,7 +359,63 @@ var CONFIG = {
     mensagem('Endereço incompleto', 'Falta o ID da pasta: tv.html?p=ID_DA_PASTA');
     return;
   }
+  if (diag) { diagnostico(); return; }
   atualizarLista();
+
+  /* ---------- modo diagnóstico: tv.html?p=ID&diag=1 ---------- */
+  function diagnostico() {
+    var el = document.getElementById('diag');
+    var linhas = [];
+    function escrever() {
+      el.innerHTML = '';
+      el.appendChild(document.createTextNode(linhas.join('\n')));
+      el.style.display = 'block';
+    }
+    var nomes = { 'I': 'i maiúsculo', 'l': 'L minúsculo', '1': 'número um',
+                  'O': 'letra O maiúscula', 'o': 'letra o minúscula', '0': 'número zero',
+                  '_': 'sublinhado', '-': 'hífen' };
+    var parecidas = [];
+    for (var i = 0; i < pasta.length; i++) {
+      var c = pasta.charAt(i);
+      if (nomes[c]) { parecidas.push('  posição ' + (i + 1) + ': ' + c + '  (' + nomes[c] + ')'); }
+    }
+    linhas.push('DIAGNÓSTICO DA TV · página ' + VERSAO);
+    linhas.push('');
+    linhas.push('ID recebido: ' + pasta);
+    linhas.push('Tamanho: ' + pasta.length + ' caracteres');
+    linhas.push('Caracteres que confundem:');
+    linhas.push(parecidas.length ? parecidas.join('\n') : '  nenhum');
+    linhas.push('');
+    linhas.push('Pasta no Google Drive: consultando...');
+    linhas.push('Arquivos na pasta: consultando...');
+    linhas.push('');
+    linhas.push('Hora da TV: ' + new Date().toString());
+    linhas.push('Navegador: ' + navigator.userAgent);
+    escrever();
+    var iPasta = linhas.length - 5;
+    var iArquivos = linhas.length - 4;
+
+    verificarPasta(function (resultado, info) {
+      linhas[iPasta] = 'Pasta no Google Drive: ' + (
+        resultado === 'ok' ? 'ENCONTRADA ("' + info + '")' :
+        resultado === 'nao_encontrada' ? 'NÃO ENCONTRADA (ID errado ou pasta não compartilhada)' :
+        resultado === 'nao_pasta' ? 'o ID é de um ARQUIVO, não de pasta' : info);
+      escrever();
+    });
+    pedir(urlLista(true), function (status, dados, texto) {
+      if (status === 200 && dados && dados.files) {
+        var imgs = 0;
+        for (var j = 0; j < dados.files.length; j++) {
+          if ((dados.files[j].mimeType || '').indexOf('image/') === 0) { imgs++; }
+        }
+        linhas[iArquivos] = 'Arquivos na pasta: ' + dados.files.length + ' no total, ' + imgs + ' imagens';
+      } else {
+        linhas[iArquivos] = 'Arquivos na pasta: HTTP ' + status + ' · ' +
+          (status ? texto.substring(0, 160) : 'sem resposta (conexão/CORS)');
+      }
+      escrever();
+    });
+  }
 })();
 </script>
 </body>
